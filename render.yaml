@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: wa-sticker-bot
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: OWNER_NUMBERS
+        value: "201500351895"
+      - key: PAIRING_MODE
+        value: qr
+      - key: STICKER_SPEED
+        value: fast
+      - key: MAX_CONCURRENT
+        value: "1"
+      - key: QR_TOKEN
+        generateValue: true

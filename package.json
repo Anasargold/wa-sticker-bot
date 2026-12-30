@@ -1,0 +1,22 @@
+{
+  "name": "wa-sticker-voice-bot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "WhatsApp bot: send a video or GIF with a command, get an animated sticker with its sound",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node test/pipeline.test.js && node test/send-path.test.js",
+    "test:pipeline": "node test/pipeline.test.js",
+    "test:send": "node test/send-path.test.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "baileys": "^7.3.1",
+    "qrcode": "^1.5.4",
+    "qrcode-terminal": "^0.12.0"
+  }
+}
