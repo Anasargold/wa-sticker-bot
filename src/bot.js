@@ -281,6 +281,8 @@ export async function startBot({ config, logger, onQR, onPairingCode, onState })
       markOnlineOnConnect: false,
       syncFullHistory: false,
       generateHighQualityLinkPreview: false,
+      // keep the socket open while waiting for a pairing code instead of cycling every ~60s
+      qrTimeout: 900000,
       browser: Browsers.ubuntu('Chrome'),
       getMessage: async () => undefined
     })

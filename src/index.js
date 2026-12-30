@@ -77,7 +77,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const code = await bot.requestPairing()
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
-      res.end(JSON.stringify({ code }))
+      res.end(JSON.stringify({ code, phone: config.phoneNumber, at: new Date().toISOString() }))
     } catch (err) {
       res.writeHead(409, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: err.message }))
@@ -119,6 +119,7 @@ console.log('  🎙️  بوت استكرات واتساب بالصوت')
 console.log(`  node ${process.version}`)
 console.log(`  ${ffmpeg || '⚠️  ffmpeg مش موجود — البوت مش هيقدر يحوّل حاجة'}`)
 console.log(`  الأرقام المسموح لها: ${[...config.ownerNumbers, ...config.allowedNumbers].join(', ') || '(none)'}`)
+console.log(`  رقم الربط: +${config.phoneNumber}`)
 console.log(`  الوضع: ${config.pairingMode === 'code' ? `كود ربط لـ +${config.phoneNumber}` : 'QR'}`)
 const base = process.env.RENDER_EXTERNAL_URL || (config.port ? `http://localhost:${config.port}` : '')
 if (base) console.log(`  صفحة الربط: ${base}/qr?t=${token}`)
