@@ -249,6 +249,17 @@ export async function startBot({ config, logger, onQR, onPairingCode, onState })
     }
   }
 
+  async function requestPairing() {
+    if (!sock) throw new Error('not connected yet')
+    if (sock.authState.creds.registered) throw new Error('already linked')
+    const code = await sock.requestPairingCode(config.phoneNumber)
+    state.pairingCode = code
+    publish()
+    onPairingCode?.(code)
+    logger.info({ code }, 'pairing code issued')
+    return code
+  }
+
   function pump() {
     while (running < config.maxConcurrent && queue.length) {
       const job = queue.shift()
@@ -282,6 +293,13 @@ export async function startBot({ config, logger, onQR, onPairingCode, onState })
         state.connected = false
         publish()
         onQR?.(qr)
+        if (config.pairingMode === 'code' && !sock.authState.creds.registered && !pairingRequested) {
+          pairingRequested = true
+          requestPairing().catch((err) => {
+            pairingRequested = false
+            logger.warn({ err: err.message }, 'could not request a pairing code')
+          })
+        }
       }
       if (connection === 'open') {
         state.connected = true
@@ -317,22 +335,8 @@ export async function startBot({ config, logger, onQR, onPairingCode, onState })
       pump()
     })
 
-    if (!sock.authState.creds.registered && config.pairingMode === 'code' && !pairingRequested) {
-      pairingRequested = true
-      setTimeout(async () => {
-        try {
-          const code = await sock.requestPairingCode(config.phoneNumber)
-          state.pairingCode = code
-          publish()
-          onPairingCode?.(code)
-        } catch (err) {
-          logger.error({ err: err.message }, 'pairing code failed; falling back to the QR')
-          pairingRequested = false
-        }
-      }, 3000)
-    }
   }
 
   await connect()
-  return { get state() { return state }, get socket() { return sock } }
+  return { get state() { return state }, get socket() { return sock }, requestPairing }
 }

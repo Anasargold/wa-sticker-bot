@@ -73,6 +73,17 @@ const server = http.createServer(async (req, res) => {
     `))
     return
   }
+  if (url.pathname === '/pair') {
+    try {
+      const code = await bot.requestPairing()
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+      res.end(JSON.stringify({ code }))
+    } catch (err) {
+      res.writeHead(409, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: err.message }))
+    }
+    return
+  }
   if (url.pathname === '/last') {
     res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
     res.end(JSON.stringify(latest.state.lastSticker ?? { none: true }))
