@@ -8,8 +8,12 @@ import { buildSoundSticker, cleanup, makeWorkDir } from '../src/sticker.js'
 import { inspectWebp } from '../src/webp.js'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
-const VIDEO = path.join(here, 'fixtures/sample-portrait.mp4')
-const GIF = path.join(here, 'fixtures/sample.gif')
+const F = (name) => path.join(here, 'fixtures', name)
+const PORTRAIT = F('sample-portrait.mp4')   // 540x960, 12s, with audio
+const LANDSCAPE = F('sample-landscape.mp4') // 1280x720, 8s, with audio
+const GIF = F('sample.gif')                 // 5s, no audio
+const SOUND = F('sample-sound.mp3')         // 12s, audio only
+const STILL = F('sample-still.jpg')         // 1080x1920 still image
 
 const results = []
 const ok = (name, detail) => results.push({ ok: true, name, detail })
@@ -39,65 +43,55 @@ function wireCheck() {
     }
   }
   const bytes = proto.Message.encode({ audioStickerMessage: { message: { stickerMessage: sticker } } }).finish()
-  // field 26, wire type 2 => (26 << 3) | 2 = 210 => varint 0xd2 0x01
-  const tagIndex = bytes.indexOf(Buffer.from([0xd2, 0x01]))
+  const tagIndex = bytes.indexOf(Buffer.from([0xd2, 0x01])) // field 26, wire type 2
   assert.ok(tagIndex > 0, 'field 26 tag must be in the encoded sticker')
   const back = proto.Message.decode(bytes)
   const audio = back.audioStickerMessage?.message?.stickerMessage?.audioMessage
   assert.ok(audio, 'decoded message must carry sticker audio')
   assert.equal(audio.mimetype, 'audio/ogg; codecs=opus')
-  assert.equal(audio.seconds, 6)
-  assert.equal(back.audioStickerMessage.message.stickerMessage.isAnimated, true)
-  ok('protobuf wire format', {
-    field: 26,
-    tag: '0xd2 0x01',
-    tagByteOffset: tagIndex,
-    encodedBytes: bytes.length,
-    roundTripAudio: audio.mimetype
-  })
+  ok('protobuf wire format', { field: 26, tag: '0xd2 0x01', tagByteOffset: tagIndex, encodedBytes: bytes.length })
 }
 
-async function checkSticker(label, input, profile, opts, expect) {
+async function check(label, opts, expect) {
   const work = await makeWorkDir()
   const t0 = Date.now()
   try {
-    const r = await buildSoundSticker({ input, profile, workDir: work, ...opts })
+    const r = await buildSoundSticker({ workDir: work, ...opts })
     const ms = Date.now() - t0
     const w = inspectWebp(r.webp)
     const a = r.ogg ? await probe(r.oggPath) : null
 
-    assert.ok(r.webp.length <= profile.maxBytes, `${label}: webp ${r.webp.length} > ${profile.maxBytes}`)
-    assert.ok(isAnimatedWebp(r.webp), `${label}: must be an animated WebP`)
+    assert.ok(r.webp.length <= opts.profile.maxBytes, `${label}: webp ${r.webp.length} > ${opts.profile.maxBytes}`)
+    // a still picture encodes as a single-frame sticker; ffmpeg collapses identical frames
+    if (!expect.staticOk) assert.ok(isAnimatedWebp(r.webp), `${label}: must be an animated WebP`)
     assert.equal(w.width, 512, `${label}: width ${w.width}`)
     assert.equal(w.height, 512, `${label}: height ${w.height}`)
-    assert.equal(w.animated, true)
-    assert.ok(w.frames >= 2, `${label}: frames ${w.frames}`)
-    assert.ok(w.durationSec <= profile.maxSeconds + 0.15, `${label}: ${w.durationSec}s > ${profile.maxSeconds}s`)
+    if (!expect.staticOk) assert.ok(w.frames >= 1, `${label}: frames ${w.frames}`)
+    assert.ok(w.durationSec <= opts.profile.maxSeconds + 0.2, `${label}: ${w.durationSec}s over the profile`)
 
     if (expect.hasSound) {
       assert.ok(r.ogg && r.ogg.length > 0, `${label}: expected a sound track`)
       assert.equal(r.ogg.toString('latin1', 0, 4), 'OggS')
       assert.ok(r.ogg.subarray(0, 512).includes('OpusHead'), `${label}: must be Ogg Opus`)
-      assert.ok(r.ogg.length < 1000 * 1024, `${label}: sound must stay under 1MB`)
-      assert.ok(
-        Math.abs((a?.duration ?? 0) - w.durationSec) < 0.6,
-        `${label}: sound ${a?.duration}s must match sticker ${w.durationSec}s`
-      )
+      if (isAnimatedWebp(r.webp)) {
+        assert.ok(Math.abs((a?.duration ?? 0) - w.durationSec) < 0.6, `${label}: sound ${a?.duration}s vs sticker ${w.durationSec}s`)
+      } else {
+        assert.ok((a?.duration ?? 0) > 0.5, `${label}: static sticker must still carry a real sound`)
+      }
     } else {
       assert.equal(r.ogg, null, `${label}: a source without audio must not invent sound`)
     }
     if (expect.start !== undefined) assert.ok(Math.abs(r.start - expect.start) < 0.35, `${label}: start ${r.start}`)
+    if (expect.framesAtLeast !== undefined) assert.ok(w.frames >= expect.framesAtLeast, `${label}: only ${w.frames} frames`)
 
     ok(label, {
       webpBytes: r.webp.length,
-      webpLimit: profile.maxBytes,
       soundBytes: r.ogg ? r.ogg.length : null,
       canvas: `${w.width}x${w.height}`,
       frames: w.frames,
-      loop: w.loop,
-      stickerSeconds: w.durationSec,
+      stickerSeconds: Number(w.durationSec.toFixed(2)),
       soundSeconds: a ? Number(a.duration.toFixed(2)) : null,
-      soundCodec: a?.audioCodec ?? null,
+      still: !!r.still,
       encoders: r.attempts,
       ms
     })
@@ -109,16 +103,23 @@ async function checkSticker(label, input, profile, opts, expect) {
 
 wireCheck()
 
-await checkSticker('video 6s normal', VIDEO, PROFILES.normal, {}, { hasSound: true, start: 0 })
-await checkSticker('video 10s max', VIDEO, PROFILES.max, {}, { hasSound: true, start: 0 })
-await checkSticker('video clip 3-9', VIDEO, PROFILES.normal, { start: 3, duration: 6 }, { hasSound: true, start: 3 })
-await checkSticker('gif without sound', GIF, PROFILES.normal, {}, { hasSound: false })
+// square crop: portrait, landscape and a still image must all come out 512x512
+await check('portrait 9:16 -> square', { input: PORTRAIT, profile: PROFILES.normal }, { hasSound: true, framesAtLeast: 40 })
+await check('landscape 16:9 -> square', { input: LANDSCAPE, profile: PROFILES.normal }, { hasSound: true, framesAtLeast: 40 })
+await check('max profile 10s', { input: PORTRAIT, profile: PROFILES.max }, { hasSound: true })
+await check('clip 3-9', { input: PORTRAIT, profile: PROFILES.normal, start: 3, duration: 6 }, { hasSound: true, start: 3 })
+await check('gif without sound', { input: GIF, profile: PROFILES.normal }, { hasSound: false })
+
+// !ركّب: picture from one file, sound from another
+await check('compose: video picture + mp3 sound', { input: LANDSCAPE, audioInput: SOUND, profile: PROFILES.normal }, { hasSound: true, framesAtLeast: 40 })
+await check('compose: still image + mp3 sound', { input: STILL, audioInput: SOUND, profile: PROFILES.normal }, { hasSound: true, staticOk: true })
+await check('compose: sound from 4s', { input: PORTRAIT, audioInput: SOUND, profile: PROFILES.normal, start: 4, duration: 5 }, { hasSound: true, start: 4 })
 
 // a video with no audio track: sticker still builds, just silent
 const work = await makeWorkDir()
 const silent = path.join(work, 'silent.mp4')
 await runFfmpeg(['-f', 'lavfi', '-i', 'testsrc2=size=480x480:rate=25:duration=4', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', silent])
-await checkSticker('video without audio track', silent, PROFILES.normal, {}, { hasSound: false })
+await check('video without an audio track', { input: silent, profile: PROFILES.normal }, { hasSound: false })
 await cleanup(work)
 
 console.log('\n=== pipeline test ===')

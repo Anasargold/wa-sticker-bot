@@ -14,15 +14,29 @@ import { parseCommand } from './command.js'
 import { PROFILES } from './config.js'
 import { buildSoundSticker, cleanup, makeWorkDir } from './sticker.js'
 import { inspectWebp } from './webp.js'
-import { clipped, failed, help, noMedia, notVideo, tooBig } from './texts.js'
+import {
+  clipped, composeAsk, composeExpired, composeNoSound, composeNoVisual,
+  failed, help, noMedia, notVideo, tooBig
+} from './texts.js'
 
 const MAX_AGE_SECONDS = 10 * 60
+const COMPOSE_TTL_MS = 60 * 1000
 
-const VIDEOISH = (type, node) => {
+/** a picture we can turn into a sticker */
+const PICTUREISH = (type, node) => {
   if (!node) return false
   if (type === 'videoMessage') return true
-  if (type === 'imageMessage') return node.mimetype === 'image/gif' || !!node.gifPlayback
+  if (type === 'imageMessage') return true
   if (type === 'documentMessage') return /^(video|image)\//.test(node.mimetype || '')
+  return false
+}
+
+/** something that can give us the sound */
+const AUDIOISH = (type, node) => {
+  if (!node) return false
+  if (type === 'audioMessage') return true
+  if (type === 'videoMessage') return true
+  if (type === 'documentMessage') return /^(audio|video)\//.test(node.mimetype || '')
   return false
 }
 
@@ -32,8 +46,34 @@ const extFor = (type, node) => {
   if (mime.includes('quicktime')) return '.mov'
   if (mime.includes('webm')) return '.webm'
   if (mime.includes('3gpp')) return '.3gp'
+  if (mime.includes('ogg')) return '.ogg'
+  if (mime.includes('mpeg') && mime.startsWith('audio/')) return '.mp3'
+  if (mime.includes('m4a') || mime.includes('mp4') && mime.startsWith('audio/')) return '.m4a'
+  if (mime.startsWith('image/jpeg')) return '.jpg'
+  if (mime.startsWith('image/png')) return '.png'
+  if (mime.startsWith('image/webp')) return '.webp'
   if (type === 'documentMessage' && node?.fileName?.includes('.')) return path.extname(node.fileName)
   return '.mp4'
+}
+
+/** the media a message carries, or the one it replies to */
+function resolveMedia(msg, content, type, node, test, jid) {
+  if (test(type, node)) return { message: msg, type, node, quoted: false }
+  const ctx = node?.contextInfo
+  if (!ctx?.quotedMessage) return null
+  const quoted = normalizeMessageContent(ctx.quotedMessage)
+  const quotedType = getContentType(quoted)
+  const quotedNode = quotedType ? quoted[quotedType] : null
+  if (!test(quotedType, quotedNode)) return null
+  return {
+    message: {
+      key: { remoteJid: jid, id: ctx.stanzaId, fromMe: false, participant: ctx.participant },
+      message: quoted
+    },
+    type: quotedType,
+    node: quotedNode,
+    quoted: true
+  }
 }
 
 /** Restores the linked-device session from AUTH_B64, so a host with no disk keeps working. */
@@ -84,6 +124,7 @@ export async function startBot({ config, logger, onQR, onPairingCode, onState })
   let reconnects = 0
   const sentIds = new Set()
   const seen = new Map()
+  const pendingCompose = new Map()
   const queue = []
   let running = 0
 
@@ -96,6 +137,98 @@ export async function startBot({ config, logger, onQR, onPairingCode, onState })
     lastSticker: null
   }
   const publish = () => onState?.({ ...state })
+
+  const composeKey = (msg) => `${msg.key.remoteJid}|${msg.key.participant || msg.key.remoteJid}`
+
+  async function sendSticker(jid, msg, cmd, visual, sound, react) {
+    const work = await makeWorkDir()
+    try {
+      const download = (source, tag) =>
+        downloadMediaMessage(source.message, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage })
+          .then(async (buffer) => {
+            const file = path.join(work, `${tag}${extFor(source.type, source.node)}`)
+            await fs.writeFile(file, buffer)
+            return file
+          })
+
+      const visualFile = await download(visual, 'visual')
+      const soundFile = sound ? await download(sound, 'sound') : null
+      const result = await buildSoundSticker({
+        input: visualFile,
+        audioInput: soundFile ?? undefined,
+        profile: cmd.profileObj,
+        start: cmd.start ?? 0,
+        duration: cmd.duration,
+        workDir: work,
+        speed: config.speed
+      })
+
+      let final = result
+      let payload = final.ogg ? { sticker: final.webp, sound: final.ogg } : { sticker: final.webp }
+      let sent
+      try {
+        sent = await sock.sendMessage(jid, payload, { quoted: msg })
+      } catch (sendErr) {
+        // WhatsApp is strict about sticker size: if the big profile is refused, retry small
+        if (cmd.profile !== 'normal') {
+          logger.warn({ err: sendErr.message }, 'big sticker refused, retrying with the normal profile')
+          final = await buildSoundSticker({
+            input: visualFile,
+            audioInput: soundFile ?? undefined,
+            profile: PROFILES.normal,
+            start: cmd.start ?? 0,
+            duration: cmd.duration,
+            workDir: work,
+            speed: config.speed
+          })
+          payload = final.ogg ? { sticker: final.webp, sound: final.ogg } : { sticker: final.webp }
+          sent = await sock.sendMessage(jid, payload, { quoted: msg })
+        } else {
+          throw sendErr
+        }
+      }
+      if (sent?.key?.id) sentIds.add(sent.key.id)
+
+      const sticker = sent?.message?.audioStickerMessage?.message?.stickerMessage ||
+        sent?.message?.stickerMessage
+      const webp = inspectWebp(final.webp)
+      state.lastSticker = {
+        at: new Date().toISOString(),
+        chat: jid,
+        isGroup: jid.endsWith('@g.us'),
+        fromMe: !!msg.key.fromMe,
+        command: cmd.kind,
+        webpBytes: final.webp.length,
+        soundBytes: final.ogg?.length ?? null,
+        frames: webp.frames,
+        canvas: `${webp.width}x${webp.height}`,
+        stickerSeconds: Number(webp.durationSec.toFixed(2)),
+        audioAttachedToSticker: !!sticker?.audioMessage,
+        audioSeconds: sticker?.audioMessage?.seconds ?? null,
+        audioMimetype: sticker?.audioMessage?.mimetype ?? null,
+        sourceHadSound: final.soundSource?.hasAudio ?? null,
+        sourceStill: !!final.still,
+        profile: cmd.profile,
+        encoders: final.attempts
+      }
+      publish()
+      logger.info({ jid, ...state.lastSticker }, 'sticker sent')
+
+      if (config.sendVoiceNote && final.ogg) {
+        await sock.sendMessage(jid, { audio: final.ogg, ptt: true, mimetype: 'audio/ogg; codecs=opus' })
+      }
+      if (final.clipped && cmd.start === undefined && (final.source.duration || 0) > final.seconds + 3) {
+        await sock.sendMessage(
+          jid,
+          { text: clipped(final.start, Number((final.start + final.seconds).toFixed(0))) },
+          { quoted: msg }
+        )
+      }
+      if (react) await react('')
+    } finally {
+      await cleanup(work)
+    }
+  }
 
   async function handleMessage(msg) {
     if (!msg?.message || !msg.key?.id) return
@@ -112,18 +245,17 @@ export async function startBot({ config, logger, onQR, onPairingCode, onState })
     }
     const age = Math.abs(Date.now() / 1000 - Number(msg.messageTimestamp || 0))
     if (Number.isFinite(age) && age > MAX_AGE_SECONDS) return
+    if (!isAllowed(msg, config, sock.user?.id)) {
+      logger.info({ jid }, 'ignored: sender not allowed')
+      return
+    }
 
     const content = normalizeMessageContent(msg.message)
     if (!content) return
     const type = getContentType(content)
     const node = type ? content[type] : null
     const caption = node?.caption || content.conversation || content.extendedTextMessage?.text || ''
-    const cmd = parseCommand(caption, config.commands)
-    if (!cmd) return
-    if (!isAllowed(msg, config, sock.user?.id)) {
-      logger.info({ jid, handles: [msg.key.participant, msg.key.remoteJid] }, 'ignored: sender not allowed')
-      return
-    }
+    const cmd = parseCommand(caption, config.commands, config.composeCommands)
 
     const react = async (text) => {
       try {
@@ -133,128 +265,65 @@ export async function startBot({ config, logger, onQR, onPairingCode, onState })
       }
     }
 
+    // the second half of !ركّب: a sound arrives after the picture was stored
+    const key = composeKey(msg)
+    const pending = pendingCompose.get(key)
+    if (pending) {
+      if (Date.now() - pending.at > COMPOSE_TTL_MS) {
+        pendingCompose.delete(key)
+        if (!cmd) await sock.sendMessage(jid, { text: composeExpired }, { quoted: msg }).catch(() => {})
+      } else if (!cmd && AUDIOISH(type, node)) {
+        pendingCompose.delete(key)
+        await react('⏳')
+        try {
+          const sound = resolveMedia(msg, content, type, node, AUDIOISH, jid)
+          await sendSticker(jid, msg, pending.cmd, pending.visual, sound, react)
+        } catch (err) {
+          logger.error({ err: err.message, code: err.code }, 'compose failed')
+          await react('❌')
+          await sock.sendMessage(jid, { text: failed }, { quoted: msg }).catch(() => {})
+        }
+        return
+      } else if (!cmd && !AUDIOISH(type, node) && (PICTUREISH(type, node) || caption)) {
+        await sock.sendMessage(jid, { text: composeNoSound }, { quoted: msg }).catch(() => {})
+      }
+    }
+
+    if (!cmd) return
+
     if (cmd.kind === 'help') {
       await sock.sendMessage(jid, { text: help }, { quoted: msg })
       return
     }
 
-    // the media is either the message itself or whatever it replies to
-    let target = VIDEOISH(type, node) ? { message: msg, type, node } : null
-    if (!target && node?.contextInfo?.quotedMessage) {
-      const ctx = node.contextInfo
-      const quoted = normalizeMessageContent(ctx.quotedMessage)
-      const quotedType = getContentType(quoted)
-      const quotedNode = quotedType ? quoted[quotedType] : null
-      if (VIDEOISH(quotedType, quotedNode)) {
-        target = {
-          message: { key: { remoteJid: jid, id: ctx.stanzaId, fromMe: false, participant: ctx.participant }, message: quoted },
-          type: quotedType,
-          node: quotedNode
-        }
+    if (cmd.kind === 'compose') {
+      const visual = resolveMedia(msg, content, type, node, PICTUREISH, jid)
+      if (!visual) {
+        await sock.sendMessage(jid, { text: composeNoVisual }, { quoted: msg })
+        return
       }
+      pendingCompose.set(key, { at: Date.now(), visual, cmd })
+      const hint = cmd.start !== undefined
+        ? `هاخد الصوت من ${cmd.start} لـ ${Number((cmd.start + (cmd.duration ?? cmd.profileObj.maxSeconds)).toFixed(0))} ثانية`
+        : null
+      await sock.sendMessage(jid, { text: composeAsk(hint) }, { quoted: msg })
+      return
     }
-    if (!target) {
+
+    const visual = resolveMedia(msg, content, type, node, PICTUREISH, jid)
+    if (!visual) {
       await sock.sendMessage(jid, { text: noMedia }, { quoted: msg })
       return
     }
 
     await react('⏳')
-    const work = await makeWorkDir()
     try {
-      const buffer = await downloadMediaMessage(target.message, 'buffer', {}, {
-        logger,
-        reuploadRequest: sock.updateMediaMessage
-      })
-      const input = path.join(work, `input${extFor(target.type, target.node)}`)
-      await fs.writeFile(input, buffer)
-      const result = await buildSoundSticker({
-        input,
-        profile: cmd.profileObj,
-        start: cmd.start ?? 0,
-        duration: cmd.duration,
-        workDir: work,
-        speed: config.speed
-      })
-      let final = result
-      let payload = final.ogg ? { sticker: final.webp, sound: final.ogg } : { sticker: final.webp }
-      let sent
-      try {
-        sent = await sock.sendMessage(jid, payload, { quoted: msg })
-      } catch (sendErr) {
-        // WhatsApp is strict about sticker size: if the big profile is refused, retry small
-        if (cmd.profile !== 'normal') {
-          logger.warn({ err: sendErr.message }, 'big sticker refused, retrying with the normal profile')
-          final = await buildSoundSticker({
-            input,
-            profile: PROFILES.normal,
-            start: cmd.start ?? 0,
-            duration: cmd.duration,
-            workDir: work,
-            speed: config.speed
-          })
-          payload = final.ogg ? { sticker: final.webp, sound: final.ogg } : { sticker: final.webp }
-          sent = await sock.sendMessage(jid, payload, { quoted: msg })
-        } else {
-          throw sendErr
-        }
-      }
-      if (sent?.key?.id) sentIds.add(sent.key.id)
-
-      // what actually went on the wire, read back from the sent message
-      const sticker = sent?.message?.audioStickerMessage?.message?.stickerMessage ||
-        sent?.message?.stickerMessage
-      const webp = inspectWebp(final.webp)
-      logger.info({
-        jid,
-        isGroup,
-        fromMe: !!msg.key.fromMe,
-        webpBytes: final.webp.length,
-        soundBytes: final.ogg?.length ?? null,
-        frames: webp.frames,
-        canvas: `${webp.width}x${webp.height}`,
-        stickerSeconds: webp.durationSec,
-        audioAttachedToSticker: !!sticker?.audioMessage,
-        audioMimetype: sticker?.audioMessage?.mimetype ?? null,
-        audioSeconds: sticker?.audioMessage?.seconds ?? null,
-        isAnimated: sticker?.isAnimated ?? null,
-        encoders: final.attempts
-      }, 'sticker sent')
-
-      if (config.sendVoiceNote && final.ogg) {
-        await sock.sendMessage(jid, { audio: final.ogg, ptt: true, mimetype: 'audio/ogg; codecs=opus' })
-      }
-      if (final.clipped && cmd.start === undefined && final.source.duration > final.seconds + 3) {
-        await sock.sendMessage(
-          jid,
-          { text: clipped(final.start, Number((final.start + final.seconds).toFixed(0))) },
-          { quoted: msg }
-        )
-      }
-      state.lastSticker = {
-        at: new Date().toISOString(),
-        chat: jid,
-        isGroup,
-        fromMe: !!msg.key.fromMe,
-        webpBytes: final.webp.length,
-        soundBytes: final.ogg?.length ?? null,
-        frames: webp.frames,
-        canvas: `${webp.width}x${webp.height}`,
-        stickerSeconds: Number(webp.durationSec.toFixed(2)),
-        audioAttachedToSticker: !!sticker?.audioMessage,
-        audioSeconds: sticker?.audioMessage?.seconds ?? null,
-        audioMimetype: sticker?.audioMessage?.mimetype ?? null,
-        profile: cmd.profile,
-        encoders: final.attempts
-      }
-      publish()
-      await react('')
+      await sendSticker(jid, msg, cmd, visual, null, react)
     } catch (err) {
       logger.error({ err: err.message, code: err.code }, 'sticker failed')
       const text = err.code === 'NO_VIDEO' ? notVideo : err.code === 'TOO_BIG' ? tooBig : failed
       await react('❌')
       await sock.sendMessage(jid, { text }, { quoted: msg }).catch(() => {})
-    } finally {
-      await cleanup(work)
     }
   }
 
@@ -340,12 +409,9 @@ export async function startBot({ config, logger, onQR, onPairingCode, onState })
 
     sock.ev.on('messages.upsert', ({ messages, type }) => {
       if (type !== 'notify' && type !== 'append') return
-      for (const msg of messages || []) {
-        queue.push(() => handleMessage(msg))
-      }
+      for (const msg of messages || []) queue.push(() => handleMessage(msg))
       pump()
     })
-
   }
 
   await connect()

@@ -2,6 +2,15 @@ import { PROFILES } from './config.js'
 
 const TIME = /^(?:(\d{1,2}):)?(\d{1,3})(?:\.(\d{1,2}))?$/
 
+/** strips Arabic diacritics and unifies alef/ya/ta-marbuta so !ركّب and !ركب match */
+export const normalizeWord = (word) =>
+  String(word || '')
+    .replace(/[\u064B-\u0652\u0670\u0640]/g, '')
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ى/g, 'ي')
+    .replace(/ة/g, 'ه')
+    .toLowerCase()
+
 /** "3" -> 3s, "0:12" -> 12s, "1:05.5" -> 65.5s */
 export function parseTime(token) {
   const m = TIME.exec(token)
@@ -15,7 +24,7 @@ export function parseTime(token) {
  * Parses a caption like "!صوت", "!صوت max", "!صوت 3-9", "!صوت 0:12".
  * Returns null when the caption is not a command.
  */
-export function parseCommand(text, commands) {
+export function parseCommand(text, commands, composeCommands = []) {
   if (!text) return null
   const trimmed = text.trim()
   if (!trimmed) return null
@@ -33,12 +42,11 @@ export function parseCommand(text, commands) {
     word = bare[1]
   }
 
-  const normalized = word.replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').toLowerCase()
-  const isHelp = ['help', 'مساعده', 'مساعدة', 'شرح'].includes(normalized)
-  const isCommand = commands.some(
-    (c) => c.replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').toLowerCase() === normalized
-  )
-  if (!isCommand && !isHelp) return null
+  const normalized = normalizeWord(word)
+  const isHelp = ['help', 'مساعده', 'شرح'].includes(normalized)
+  const isCommand = commands.some((c) => normalizeWord(c) === normalized)
+  const isCompose = composeCommands.some((c) => normalizeWord(c) === normalized)
+  if (!isCommand && !isHelp && !isCompose) return null
   if (isHelp) return { kind: 'help' }
 
   const tokens = rest.split(/[\s,]+/).filter(Boolean)
@@ -75,5 +83,5 @@ export function parseCommand(text, commands) {
     opts.duration = profile.maxSeconds
     opts.truncatedByProfile = true
   }
-  return { kind: 'sticker', ...opts, profileObj: profile }
+  return { kind: isCompose ? 'compose' : 'sticker', ...opts, profileObj: profile }
 }

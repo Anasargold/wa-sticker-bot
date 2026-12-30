@@ -39,21 +39,27 @@ export async function cleanup(dir) {
 
 /**
  * Builds the animated WebP + the Ogg Opus sound for one sticker.
+ * `input` is the picture, `audioInput` (optional) is a second file to take the sound from.
  * Shrinks quality/fps, then the clip length, until the WebP fits the profile.
  */
-export async function buildSoundSticker({ input, profile, start = 0, duration, workDir, speed = 'normal' }) {
+export async function buildSoundSticker({ input, audioInput, profile, start = 0, duration, workDir, speed = 'normal' }) {
   const LADDER = LADDERS[speed] || LADDERS.normal
-  const info = await probe(input)
-  if (!info.hasVideo) {
+  const visual = await probe(input)
+  if (!visual.hasVideo) {
     const err = new Error('no-video')
     err.code = 'NO_VIDEO'
     throw err
   }
-  const mediaDuration = info.duration || 0
-  let clipStart = Math.max(0, Math.min(start, Math.max(0, mediaDuration - 0.5)))
-  const available = mediaDuration ? mediaDuration - clipStart : profile.maxSeconds
-  let clipLength = Math.min(duration ?? profile.maxSeconds, profile.maxSeconds, available)
-  if (!(clipLength > 0.5)) clipLength = Math.min(profile.maxSeconds, Math.max(0.5, available))
+  const sound = audioInput ? await probe(audioInput) : visual
+  const hasSound = !!sound.hasAudio
+
+  const visualDuration = visual.still ? 0 : visual.duration || 0
+  const soundDuration = hasSound ? sound.duration || 0 : 0
+  const wanted = duration ?? profile.maxSeconds
+  let clipLength = Math.min(wanted, profile.maxSeconds)
+  if (visualDuration > 0) clipLength = Math.min(clipLength, visualDuration - Math.min(start, Math.max(0, visualDuration - 0.5)))
+  if (soundDuration > 0) clipLength = Math.min(clipLength, Math.max(0.5, soundDuration - start))
+  if (!(clipLength > 0.5)) clipLength = Math.min(profile.maxSeconds, 3)
 
   const webpPath = path.join(workDir, 'sticker.webp')
   const oggPath = path.join(workDir, 'sound.ogg')
@@ -61,22 +67,23 @@ export async function buildSoundSticker({ input, profile, start = 0, duration, w
 
   let webp = null
   let used = null
+  let length = clipLength
   const startedAt = Date.now()
   for (let i = 0; i < MAX_ATTEMPTS; i++) {
     const rung = LADDER[Math.min(i, LADDER.length - 1)]
-    // once the ladder is exhausted, keep the last rung and shorten the clip
-    if (i >= LADDER.length) clipLength = Math.max(1.5, clipLength - 0.5)
+    if (i >= LADDER.length) length = Math.max(1.5, length - 0.5)
     await encodeAnimatedWebp({
       input,
       out: webpPath,
-      start: clipStart,
-      duration: clipLength,
+      start: visual.still ? 0 : start,
+      duration: length,
       fps: rung.fps,
       quality: rung.quality,
-      compressionLevel: rung.compressionLevel
+      compressionLevel: rung.compressionLevel,
+      still: visual.still
     })
     webp = await fs.readFile(webpPath)
-    attempts.push({ fps: rung.fps, quality: rung.quality, seconds: Number(clipLength.toFixed(2)), bytes: webp.length, ms: Date.now() - startedAt })
+    attempts.push({ fps: rung.fps, quality: rung.quality, seconds: Number(length.toFixed(2)), bytes: webp.length, ms: Date.now() - startedAt })
     if (webp.length <= profile.maxBytes) {
       used = rung
       break
@@ -90,8 +97,8 @@ export async function buildSoundSticker({ input, profile, start = 0, duration, w
   }
 
   let ogg = null
-  if (info.hasAudio) {
-    await encodeOggOpus({ input, out: oggPath, start: clipStart, duration: clipLength })
+  if (hasSound) {
+    await encodeOggOpus({ input: audioInput || input, out: oggPath, start, duration: length })
     ogg = await fs.readFile(oggPath)
   }
 
@@ -102,9 +109,11 @@ export async function buildSoundSticker({ input, profile, start = 0, duration, w
     oggPath,
     attempts,
     used,
-    seconds: Number(clipLength.toFixed(2)),
-    start: Number(clipStart.toFixed(2)),
-    source: info,
-    clipped: mediaDuration > clipStart + clipLength + 0.2
+    seconds: Number(length.toFixed(2)),
+    start: Number(start.toFixed(2)),
+    source: visual,
+    soundSource: sound,
+    still: visual.still,
+    clipped: (visualDuration || soundDuration) > start + length + 0.2
   }
 }

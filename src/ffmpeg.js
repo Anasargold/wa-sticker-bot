@@ -16,6 +16,7 @@ export async function probe(file) {
   const duration = Number(info.format?.duration ?? video?.duration ?? 0) || 0
   const fps = video ? Number(String(video.avg_frame_rate || '0').split('/')[0]) /
     Number(String(video.avg_frame_rate || '1').split('/')[1] || 1) : 0
+  const frames = Number(video?.nb_frames ?? 0) || 0
   return {
     duration,
     hasVideo: !!video,
@@ -23,8 +24,11 @@ export async function probe(file) {
     width: video?.width,
     height: video?.height,
     fps: Number.isFinite(fps) ? fps : 0,
+    frames,
     videoCodec: video?.codec_name,
-    audioCodec: audio?.codec_name
+    audioCodec: audio?.codec_name,
+    // a still image decodes as one frame with no duration
+    still: !!video && !audio && duration < 0.2 && (!frames || frames <= 1)
   }
 }
 
@@ -34,18 +38,24 @@ export async function runFfmpeg(args) {
   })
 }
 
-/** Animated WebP, 512x512, transparent padding, sized by fps + quality. */
-export async function encodeAnimatedWebp({ input, out, start, duration, fps, quality, compressionLevel = 4 }) {
+/**
+ * Animated WebP, always a 512x512 square.
+ * Cover crop: scale until the frame covers 512x512, then cut the middle out of it.
+ * Portrait sources keep a little more of the top (faces sit above the middle).
+ */
+export async function encodeAnimatedWebp({ input, out, start, duration, fps, quality, compressionLevel = 4, still = false }) {
   const filter = [
     `fps=${fps}`,
-    'scale=512:512:force_original_aspect_ratio=decrease',
-    'pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000',
+    'scale=512:512:force_original_aspect_ratio=increase',
+    'crop=512:512:(iw-512)/2:(ih-512)*0.38',
     'setsar=1',
     'format=rgba'
   ].join(',')
+  const loopArgs = still ? ['-loop', '1'] : []
   await runFfmpeg([
     '-ss', String(start),
     '-t', String(duration),
+    ...loopArgs,
     '-i', input,
     '-an',
     '-vf', filter,

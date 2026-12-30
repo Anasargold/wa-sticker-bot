@@ -27,6 +27,11 @@ export const config = {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean),
+  // picture from one message, sound from another
+  composeCommands: (process.env.COMPOSE_COMMANDS || 'ركب,compose,دمج')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean),
 
   // 'qr' shows a QR to scan, 'code' prints an 8-character code to type in WhatsApp > Linked devices
   pairingMode: (process.env.PAIRING_MODE || 'qr').toLowerCase(),
