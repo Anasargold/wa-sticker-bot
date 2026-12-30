@@ -43,7 +43,7 @@ export async function restoreAuthFromEnv(authDir, b64, logger) {
     await fs.mkdir(authDir, { recursive: true })
     const existing = await fs.readdir(authDir).catch(() => [])
     if (existing.includes('creds.json')) return false
-    const payload = JSON.parse(Buffer.from(b64, 'base64').toString('utf8'))
+    const payload = JSON.parse(Buffer.from(String(b64).trim(), 'base64').toString('utf8'))
     for (const [name, content] of Object.entries(payload.files || {})) {
       if (!/^[A-Za-z0-9_.-]+$/.test(name)) continue
       await fs.writeFile(path.join(authDir, name), Buffer.from(content, 'base64'))
@@ -60,14 +60,23 @@ export async function readAuthBundle(authDir) {
   const names = await fs.readdir(authDir)
   const files = {}
   for (const name of names) {
-    if (!/^[A-Za-z0-9_.-]+$/.test(name) || name.startsWith('qr')) continue
+    if (!/^[A-Za-z0-9_.-]+$/.test(name) || name.startsWith('qr') || name.endsWith('.tmp')) continue
     files[name] = (await fs.readFile(path.join(authDir, name))).toString('base64')
   }
   return Buffer.from(JSON.stringify({ files }), 'utf8').toString('base64')
 }
 
 export async function startBot({ config, logger, onQR, onPairingCode, onState }) {
-  await restoreAuthFromEnv(config.authDir, config.authB64, logger)
+  let bundle = config.authB64
+  if (!bundle && config.authFile) {
+    try {
+      bundle = await fs.readFile(config.authFile, 'utf8')
+      logger.info({ file: config.authFile }, 'read the session bundle from a file')
+    } catch (err) {
+      logger.warn({ file: config.authFile, err: err.message }, 'could not read AUTH_FILE')
+    }
+  }
+  await restoreAuthFromEnv(config.authDir, bundle, logger)
   const { state: authState, saveCreds } = await useMultiFileAuthState(config.authDir)
 
   let sock = null

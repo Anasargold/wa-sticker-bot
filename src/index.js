@@ -91,7 +91,15 @@ const server = http.createServer(async (req, res) => {
   }
   if (url.pathname === '/session') {
     try {
-      const bundle = await readAuthBundle(config.authDir)
+      let bundle = ''
+      for (let attempt = 0; attempt < 4 && !bundle; attempt++) {
+        try {
+          bundle = await readAuthBundle(config.authDir)
+        } catch (err) {
+          if (attempt === 3) throw err
+          await new Promise((r) => setTimeout(r, 400))
+        }
+      }
       res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
       res.end(bundle)
     } catch (err) {

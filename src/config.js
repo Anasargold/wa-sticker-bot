@@ -34,6 +34,7 @@ export const config = {
 
   authDir: process.env.AUTH_DIR || path.resolve('auth'),
   authB64: process.env.AUTH_B64 || '',
+  authFile: process.env.AUTH_FILE || '',
   sessionExport: bool(process.env.SESSION_EXPORT, true),
 
   port: int(process.env.PORT, 3000),
