@@ -12,6 +12,7 @@ import {
 import { isAllowed } from './access.js'
 import { parseCommand } from './command.js'
 import { PROFILES } from './config.js'
+import { makeSessionStore } from './session-store.js'
 import { buildSoundSticker, cleanup, makeWorkDir } from './sticker.js'
 import { inspectWebp } from './webp.js'
 import {
@@ -96,11 +97,13 @@ export async function restoreAuthFromEnv(authDir, b64, logger) {
   }
 }
 
-export async function readAuthBundle(authDir) {
+export async function readAuthBundle(authDir, { compact = false } = {}) {
   const names = await fs.readdir(authDir)
   const files = {}
   for (const name of names) {
     if (!/^[A-Za-z0-9_.-]+$/.test(name) || name.startsWith('qr') || name.endsWith('.tmp')) continue
+    // thousands of LID mapping files are rebuilt on demand and would swamp every save
+    if (compact && name.startsWith('lid-mapping-')) continue
     files[name] = (await fs.readFile(path.join(authDir, name))).toString('base64')
   }
   return Buffer.from(JSON.stringify({ files }), 'utf8').toString('base64')
@@ -117,6 +120,20 @@ export async function startBot({ config, logger, onQR, onPairingCode, onState })
     }
   }
   await restoreAuthFromEnv(config.authDir, bundle, logger)
+  const store = makeSessionStore(config.redisUrl, logger)
+  if (store) {
+    const hasCreds = await fs.readdir(config.authDir).then((n) => n.includes('creds.json')).catch(() => false)
+    if (!hasCreds) {
+      const saved = await store.load().catch((err) => {
+        logger.warn({ err: err.message }, 'could not read the saved session')
+        return null
+      })
+      if (saved) {
+        const ok = await restoreAuthFromEnv(config.authDir, saved, logger)
+        logger.info({ restored: ok }, 'session restored from the store')
+      }
+    }
+  }
   const { state: authState, saveCreds } = await useMultiFileAuthState(config.authDir)
 
   let sock = null
@@ -137,6 +154,23 @@ export async function startBot({ config, logger, onQR, onPairingCode, onState })
     lastSticker: null
   }
   const publish = () => onState?.({ ...state })
+
+  let lastSave = 0
+  let saving = null
+  const persistSession = (force = false) => {
+    if (!store) return
+    const now = Date.now()
+    if (!force && now - lastSave < 30000) return
+    if (saving) return
+    lastSave = now
+    saving = readAuthBundle(config.authDir, { compact: true })
+      .then((bundle) => store.save(bundle))
+      .then(() => logger.debug('session saved to the store'))
+      .catch((err) => logger.warn({ err: err.message }, 'could not save the session'))
+      .finally(() => {
+        saving = null
+      })
+  }
 
   const composeKey = (msg) => `${msg.key.remoteJid}|${msg.key.participant || msg.key.remoteJid}`
 
@@ -364,7 +398,10 @@ export async function startBot({ config, logger, onQR, onPairingCode, onState })
       browser: Browsers.ubuntu('Chrome'),
       getMessage: async () => undefined
     })
-    sock.ev.on('creds.update', saveCreds)
+    sock.ev.on('creds.update', () => {
+      saveCreds()
+      persistSession()
+    })
 
     sock.ev.on('connection.update', async (update) => {
       const { connection, lastDisconnect, qr } = update
@@ -389,6 +426,7 @@ export async function startBot({ config, logger, onQR, onPairingCode, onState })
         state.lastError = null
         reconnects = 0
         publish()
+        persistSession(true)
         logger.info({ me: sock.user?.id, name: sock.user?.name }, 'connected to WhatsApp')
       }
       if (connection === 'close') {

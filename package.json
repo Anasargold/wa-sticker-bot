@@ -7,7 +7,7 @@
   "main": "src/index.js",
   "scripts": {
     "start": "node src/index.js",
-    "test": "node test/pipeline.test.js && node test/send-path.test.js",
+    "test": "node test/pipeline.test.js && node test/send-path.test.js && node test/session.test.js",
     "test:pipeline": "node test/pipeline.test.js",
     "test:send": "node test/send-path.test.js"
   },
@@ -16,6 +16,7 @@
   },
   "dependencies": {
     "baileys": "^7.3.1",
+    "ioredis": "^6.2.0",
     "qrcode": "^1.5.4",
     "qrcode-terminal": "^0.12.0"
   }
