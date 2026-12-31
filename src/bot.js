@@ -138,6 +138,10 @@ export async function startBot({ config, logger, onQR, onPairingCode, onState })
 
   let sock = null
   let pairingRequested = false
+  let lastPairAttemptAt = 0
+  // WhatsApp rate-limits pairing-code requests per number; a reconnect loop must not
+  // fire a new request every few seconds, or the number stays blocked for good.
+  const PAIR_COOLDOWN_MS = 15 * 60 * 1000
   let reconnects = 0
   const sentIds = new Set()
   const seen = new Map()
@@ -410,8 +414,9 @@ export async function startBot({ config, logger, onQR, onPairingCode, onState })
         state.connected = false
         publish()
         onQR?.(qr)
-        if (config.pairingMode === 'code' && !sock.authState.creds.registered && !pairingRequested) {
+        if (config.pairingMode === 'code' && !sock.authState.creds.registered && !pairingRequested && Date.now() - lastPairAttemptAt > PAIR_COOLDOWN_MS) {
           pairingRequested = true
+          lastPairAttemptAt = Date.now()
           requestPairing().catch((err) => {
             pairingRequested = false
             logger.warn({ err: err.message }, 'could not request a pairing code')
